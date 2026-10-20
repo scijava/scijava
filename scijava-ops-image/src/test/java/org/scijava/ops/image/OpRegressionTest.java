@@ -42,7 +42,7 @@ public class OpRegressionTest {
 
 	@Test
 	public void testOpDiscoveryRegression() {
-		long expected = 2085;
+		long expected = 2086;
 		long actual = ops.infos().size();
 		assertEquals(expected, actual);
 	}

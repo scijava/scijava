@@ -70,6 +70,22 @@ public final class ApplyThresholdMethodLocal {
 	}
 
 	/**
+	 * @implNote op names='threshold.huangFast'
+	 */
+	public static class LocalHuangFast<T extends RealType<T>> extends
+		AbstractApplyLocalHistogramBasedThreshold<T>
+	{
+
+		@OpDependency(name = "threshold.huangFast")
+		private Computers.Arity1<Histogram1d<T>, T> computeThresholdOp;
+
+		@Override
+		protected Computers.Arity1<Histogram1d<T>, T> getComputeThresholdOp() {
+			return computeThresholdOp;
+		}
+	}
+
+	/**
 	 * @implNote op names='threshold.ij1'
 	 */
 	public static class LocalIJ1<T extends RealType<T>> extends

@@ -29,6 +29,7 @@
 
 package org.scijava.ops.image.image.integral;
 
+import java.util.Arrays;
 import java.util.function.Function;
 
 import net.imglib2.RandomAccessibleInterval;
@@ -36,10 +37,17 @@ import net.imglib2.algorithm.integral.IntegralImg;
 import net.imglib2.converter.RealDoubleConverter;
 import net.imglib2.type.numeric.RealType;
 import net.imglib2.type.numeric.real.DoubleType;
+import net.imglib2.util.Intervals;
+import net.imglib2.view.Views;
 
 /**
  * Wrapper op for the creation of integral images with
  * {@code net.imglib2.algorithm.integral.IntegralImg}.
+ * <p>
+ * Like {@link DefaultIntegralImg}, the integral image has the interval of its
+ * input: each pixel holds the sum of the input pixels up to and including its
+ * position.
+ * </p>
  *
  * @see IntegralImg
  * @author Stefan Helfrich (University of Konstanz)
@@ -49,31 +57,27 @@ public class WrappedIntegralImg<I extends RealType<I>> implements
 	Function<RandomAccessibleInterval<I>, RandomAccessibleInterval<DoubleType>>
 {
 
-	private IntegralImg<I, DoubleType> integralImg;
-
 	/**
-	 * TODO
+	 * Computes the integral image of an input image.
 	 *
-	 * @param input
-	 * @return the output
+	 * @param input the input image
+	 * @return the integral image, with the interval of {@code input}
 	 */
 	@Override
 	public RandomAccessibleInterval<DoubleType> apply(
 		final RandomAccessibleInterval<I> input)
 	{
-		// Create IntegralImg from input
-		integralImg = new IntegralImg<>(input, new DoubleType(),
+		final var integralImg = new IntegralImg<>(input, new DoubleType(),
 			new RealDoubleConverter<I>());
+		if (!integralImg.process()) return null;
 
-		// integralImg will be larger by one pixel in each dimension than input
-		// due
-		// to the computation of the integral image
-		RandomAccessibleInterval<DoubleType> img = null;
-		if (integralImg.process()) {
-			img = integralImg.getResult();
-		}
-
-		return img;
+		// Note: IntegralImg prepends a row of zeros in each dimension. Drop it,
+		// so that the result matches the input, as DefaultIntegralImg's does.
+		final var ones = new long[input.numDimensions()];
+		Arrays.fill(ones, 1);
+		final var img = Views.offsetInterval(integralImg.getResult(), ones, input
+			.dimensionsAsLongArray());
+		return Views.translate(img, Intervals.minAsLongArray(input));
 	}
 
 }

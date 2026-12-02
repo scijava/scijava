@@ -67,6 +67,16 @@ import org.scijava.ops.image.threshold.AbstractComputeThresholdHistogram;
 public class ComputeHuangThreshold<T extends RealType<T>> extends
 	AbstractComputeThresholdHistogram<T>
 {
+	/**
+	 * Computes the Huang threshold for a histogram.
+	 *
+	 * @param input the histogram to threshold
+	 * @param output the output threshold value
+	 */
+	@Override
+	public void compute(final Histogram1d<T> input, final T output) {
+		super.compute(input, output);
+	}
 
 	/**
 	 * Computes the Huang threshold bin of a histogram.

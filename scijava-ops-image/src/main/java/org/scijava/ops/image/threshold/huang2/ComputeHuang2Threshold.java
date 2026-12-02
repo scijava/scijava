@@ -53,6 +53,16 @@ import net.imglib2.type.numeric.RealType;
 public class ComputeHuang2Threshold<T extends RealType<T>> extends
 	AbstractComputeThresholdHistogram<T>
 {
+	/**
+	 * Computes the Huang2 threshold for a histogram.
+	 *
+	 * @param input the histogram to threshold
+	 * @param output the output threshold value
+	 */
+	@Override
+	public void compute(final Histogram1d<T> input, final T output) {
+		super.compute(input, output);
+	}
 
 	/**
 	 * Computes the Huang2 threshold bin of a histogram.

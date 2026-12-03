@@ -48,6 +48,17 @@ public class ComputePercentileThreshold<T extends RealType<T>> extends
 {
 
 	/**
+	 * Computes the threshold for a histogram.
+	 *
+	 * @param input the histogram to threshold
+	 * @param output the output threshold value
+	 */
+	@Override
+	public void compute(final Histogram1d<T> input, final T output) {
+		super.compute(input, output);
+	}
+
+	/**
 	 * @param hist the {@link Histogram1d}
 	 * @return the Percentile threshold value
 	 */

@@ -36,10 +36,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -64,7 +67,10 @@ import org.eclipse.lsp4j.SignatureHelpParams;
 import org.eclipse.lsp4j.TextDocumentContentChangeEvent;
 import org.eclipse.lsp4j.TextDocumentItem;
 import org.eclipse.lsp4j.TextEdit;
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseError;
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode;
 import org.eclipse.lsp4j.services.LanguageServer;
 import org.eclipse.lsp4j.services.TextDocumentService;
 import org.scijava.lsp.Environment;
@@ -136,6 +142,21 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 	private final Map<String, String> texts = new ConcurrentHashMap<>();
 
 	/**
+	 * How long to wait, at most, for the stubs of the packages a script imports
+	 * before asking the Python server about it (in seconds).
+	 */
+	private static final long STUB_TIMEOUT = 10;
+
+	/**
+	 * How many times to ask the Python server again when an answer is
+	 * invalidated as it is made (e.g. by stubs written meanwhile).
+	 */
+	private static final int RETRIES = 5;
+
+	/** How long to wait before asking again, in milliseconds. */
+	private static final long RETRY_DELAY = 100;
+
+	/**
 	 * @param environment Where the scripts run (e.g. a live interpreter).
 	 * @param servers Launches the Python server.
 	 */
@@ -162,19 +183,19 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 		super.didOpen(params);
 		final TextDocumentItem item = params.getTextDocument();
 		texts.put(item.getUri(), item.getText());
-		final String text = prepare(item.getText());
+		writeStubs(item.getText());
 		documents().didOpen(new DidOpenTextDocumentParams(new TextDocumentItem(
-			item.getUri(), "python", item.getVersion(), text)));
+			item.getUri(), "python", item.getVersion(), item.getText())));
 	}
 
 	@Override
 	public void didChange(final DidChangeTextDocumentParams params) {
 		super.didChange(params);
 		if (params.getContentChanges().isEmpty()) return;
-		final String original = params.getContentChanges().get(params
+		final String text = params.getContentChanges().get(params
 			.getContentChanges().size() - 1).getText();
-		texts.put(params.getTextDocument().getUri(), original);
-		final String text = prepare(original);
+		texts.put(params.getTextDocument().getUri(), text);
+		writeStubs(text);
 		documents().didChange(new DidChangeTextDocumentParams(params
 			.getTextDocument(), Collections.singletonList(
 				new TextDocumentContentChangeEvent(text))));
@@ -200,7 +221,8 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 		final Set<String> dunders = dunders(params);
 		// TODO: In a call's arguments, with nothing typed, offer the variables of
 		// the parameter's type first, as Jython's own analysis did.
-		return orNull(documents().completion(params)).thenApply(answer -> {
+		return whenReady(params.getTextDocument().getUri(), () -> documents()
+			.completion(params)).thenApply(answer -> {
 			final CompletionList merged = merge(list(answer), own);
 			if (dunders != null) merged.getItems().removeIf(item -> DUNDER.matcher(
 				item.getLabel()).matches() && !dunders.contains(item.getLabel()));
@@ -215,8 +237,7 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 		if (OWN.equals(item.getData())) {
 			return CompletableFuture.completedFuture(item);
 		}
-		return orNull(documents().resolveCompletionItem(item)).thenApply(
-			resolved -> resolved == null ? item : resolved);
+		return documents().resolveCompletionItem(item);
 	}
 
 	@Override
@@ -225,12 +246,14 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 	{
 		// TODO: All of a Java method's overloads, rated against the arguments
 		// typed, as Jython's own analysis did.
-		return orNull(documents().signatureHelp(params));
+		return whenReady(params.getTextDocument().getUri(), () -> documents()
+			.signatureHelp(params));
 	}
 
 	@Override
 	public CompletableFuture<Hover> hover(final HoverParams params) {
-		return orNull(documents().hover(params));
+		return whenReady(params.getTextDocument().getUri(), () -> documents()
+			.hover(params));
 	}
 
 	@Override
@@ -283,14 +306,104 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 	}
 
 	/**
-	 * Gets a script ready for the server: writes the stubs of the packages it
-	 * imports (in the background). (A live interpreter's variables are
-	 * declared, and their packages imported, in the script's header; see
-	 * {@code ScriptDialect#header}.)
+	 * Starts writing the stubs of the packages a script imports, so that they
+	 * are likely written by the time a request about it waits for them (see
+	 * {@link #whenReady}).
+	 * <p>
+	 * NB: A live interpreter's variables are declared, and their packages
+	 * imported, in the script's header (see {@code ScriptDialect#header}), so
+	 * their stubs are written too.
+	 * </p>
 	 */
-	private String prepare(final String text) {
-		stubs.ensure(new TreeSet<>(JavaStubs.imports(text)));
-		return text;
+	private void writeStubs(final String text) {
+		stubs.ensure(JavaStubs.imports(text));
+	}
+
+	/**
+	 * Asks the Python server about a script once the stubs of the packages it
+	 * imports are written (or, failing that, after {@link #STUB_TIMEOUT}), so
+	 * that it knows their Java types. If the server fails, so does the answer;
+	 * if it reports the content modified as it answered (e.g. by the stubs of
+	 * other packages, written meanwhile), asks again (see {@link #RETRIES}).
+	 * <p>
+	 * If the script changes before the server is asked (or asked again), the
+	 * answer fails with {@link ResponseErrorCode#ContentModified}, without
+	 * asking: the request's position is in the earlier text.
+	 * </p>
+	 * <p>
+	 * NB: The server is told of each stub before it counts as written (see
+	 * {@link JavaStubs#listen}); as it reads its messages in order, it knows of
+	 * them before the question. The stubs were asked for as the script was
+	 * opened or changed (see {@link #writeStubs}); asking again just finds
+	 * them.
+	 * </p>
+	 */
+	private <T> CompletableFuture<T> whenReady(final String uri,
+		final Supplier<CompletableFuture<T>> ask)
+	{
+		final String requestContent = texts.get(uri);
+		if (requestContent == null) {
+			// Client asked about a document it hasn't opened yet.
+			return CompletableFuture.completedFuture(null);
+		}
+		// Generate any needed Java stubs
+		CompletableFuture<Void> generateStubs = stubs
+			.ensure(JavaStubs.imports(requestContent)) //
+			.exceptionally(error -> null) //
+			.completeOnTimeout(null, STUB_TIMEOUT, TimeUnit.SECONDS);
+		// Then ask the question
+		return generateStubs.thenCompose(written -> askRetrying(uri,
+				requestContent, ask, RETRIES));
+	}
+
+	/**
+	 * Asks {@code ask} (up to {@code numRetries} times, in case content like
+	 * stubs files is modified), so long as the document text remains
+	 * {@code requestContent}
+	 */
+	private <T> CompletableFuture<T> askRetrying(final String uri,
+		final String requestContent, final Supplier<CompletableFuture<T>> ask,
+		final int numRetries)
+	{
+		if (!requestContent.equals(texts.get(uri))) {
+			// Document text changed; cancel this request
+			return CompletableFuture.failedFuture(new ResponseErrorException(
+				new ResponseError(ResponseErrorCode.ContentModified,
+					"Script changed before the server was asked", null)));
+		}
+		return ask.get().handle((answer, error) -> {
+			if (error == null) {
+				// Answered.
+				return CompletableFuture.completedFuture(answer);
+			}
+			if (numRetries > 0 && contentModified(error)) {
+				// Invalidated as it was made: ask again, after a while.
+				return CompletableFuture.runAsync(() -> {}, CompletableFuture
+					.delayedExecutor(RETRY_DELAY, TimeUnit.MILLISECONDS)) //
+					.thenCompose(waited -> askRetrying(uri, requestContent, ask,
+						numRetries - 1));
+			}
+			// Another error, or out of retries: give up.
+			return CompletableFuture.<T> failedFuture(error);
+		}).thenCompose(next -> next);
+	}
+
+	/** Whether the server reported the content modified as it answered. */
+	private static boolean contentModified(final Throwable error) {
+		final Throwable cause = cause(error);
+		return cause instanceof ResponseErrorException &&
+			((ResponseErrorException) cause).getResponseError()
+				.getCode() == ResponseErrorCode.ContentModified.getValue();
+	}
+
+	/** The error itself, unwrapped from any futures' exceptions. */
+	private static Throwable cause(Throwable error) {
+		while ((error instanceof CompletionException ||
+			error instanceof ExecutionException) && error.getCause() != null)
+		{
+			error = error.getCause();
+		}
+		return error;
 	}
 
 	/**
@@ -331,14 +444,6 @@ class JythonLanguageServer extends AbstractInProcessLanguageServer {
 		if (answer == null) return null;
 		return answer.isRight() ? answer.getRight() : new CompletionList(answer
 			.getLeft());
-	}
-
-	/** The answer; or null, if the server failed (e.g. it is not ready). */
-	private static <T> CompletableFuture<T> orNull(
-		final CompletableFuture<T> answer)
-	{
-		return answer == null ? CompletableFuture.completedFuture(null) : answer
-			.exceptionally(error -> null);
 	}
 
 	/**

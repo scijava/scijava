@@ -29,6 +29,11 @@
 
 package org.scijava.ops.image.threshold;
 
+import java.util.Iterator;
+import java.util.NoSuchElementException;
+import java.util.function.BiFunction;
+import java.util.function.Predicate;
+
 import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.histogram.Histogram1d;
 import net.imglib2.type.logic.BitType;
@@ -43,7 +48,7 @@ import org.scijava.ops.spi.OpDependency;
  * An abstract base class for Ops using a {@link Histogram1d} to compute a
  * threshold across an {@link Iterable}.
  * <p>
- * The histogram is created by {@link Thresholds#histogram}: integer images get
+ * The histogram is created by {@code threshold.histogram}: integer images get
  * one bin per grey level between their minimum and maximum, as in ImageJ's
  * Auto_Threshold plugin. A histogram with a single grey level yields that
  * level (no foreground). Images with exactly two grey levels are split between
@@ -72,6 +77,9 @@ public abstract class AbstractApplyThresholdImg< //
 	@OpDependency(name = "threshold.apply")
 	private Computers.Arity2<I, T, J> applyThresholdOp;
 
+	@OpDependency(name = "threshold.histogram")
+	private BiFunction<Iterable<T>, Long, Histogram1d<T>> histogramOp;
+
 	/**
 	 * Thresholds {@code input}, storing the result in {@code output}. Pixels
 	 * strictly above the computed threshold are foreground.
@@ -92,7 +100,7 @@ public abstract class AbstractApplyThresholdImg< //
 		if (ignoreBlack == null) ignoreBlack = false;
 		if (ignoreWhite == null) ignoreWhite = false;
 		final var threshold = input.iterator().next().createVariable();
-		var histogram = Thresholds.histogram(input, null);
+		var histogram = histogramOp.apply(input, Thresholds.MAX_LEVEL_BINS);
 		// Note: Like Auto_Threshold, detect bilevel images before ignoring.
 		final var bilevel = Thresholds.bilevelBin(histogram);
 		if (bilevel >= 0) histogram.getCenterValue(bilevel, threshold);
@@ -101,10 +109,10 @@ public abstract class AbstractApplyThresholdImg< //
 				final var black = threshold.getMinValue();
 				final var white = threshold.getMaxValue();
 				final boolean noBlack = ignoreBlack, noWhite = ignoreWhite;
-				histogram = Thresholds.histogram(input, v -> {
+				histogram = histogramOp.apply(filter(input, v -> {
 					final var d = v.getRealDouble();
 					return !(noBlack && d == black || noWhite && d == white);
-				});
+				}), Thresholds.MAX_LEVEL_BINS);
 			}
 			if (histogram == null) threshold.setReal(threshold.getMaxValue());
 			else if (histogram.getBinCount() < 2) histogram.getCenterValue(0,
@@ -116,5 +124,40 @@ public abstract class AbstractApplyThresholdImg< //
 
 	protected abstract Computers.Arity1<Histogram1d<T>, T>
 		getComputeThresholdOp();
+
+	/**
+	 * Views the values that pass a test.
+	 * <p>
+	 * Note: The iterator finds each next value in {@code hasNext()}, so the
+	 * value returned by {@code next()} is valid only until the following call
+	 * to {@code hasNext()}, as with the reused instances of an ImgLib2 cursor.
+	 * </p>
+	 */
+	private static <T> Iterable<T> filter(final Iterable<T> values,
+		final Predicate<T> include)
+	{
+		return () -> new Iterator<>() {
+
+			private final Iterator<T> it = values.iterator();
+			private T next;
+
+			@Override
+			public boolean hasNext() {
+				while (next == null && it.hasNext()) {
+					final var v = it.next();
+					if (include.test(v)) next = v;
+				}
+				return next != null;
+			}
+
+			@Override
+			public T next() {
+				if (!hasNext()) throw new NoSuchElementException();
+				final var v = next;
+				next = null;
+				return v;
+			}
+		};
+	}
 
 }

@@ -30,6 +30,8 @@
 package org.scijava.ops.image.threshold;
 
 
+import java.util.function.BiFunction;
+
 import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.algorithm.neighborhood.Shape;
 import net.imglib2.histogram.Histogram1d;
@@ -379,6 +381,9 @@ public final class ApplyThresholdMethodLocal {
 		@OpDependency(name = "filter.applyCenterAware")
 		private Computers.Arity4<RandomAccessibleInterval<T>, Computers.Arity2<Iterable<T>, T, BitType>, Shape, OutOfBoundsFactory<T, RandomAccessibleInterval<T>>, RandomAccessibleInterval<BitType>> applyFilterOp;
 
+		@OpDependency(name = "threshold.histogram")
+		private BiFunction<Iterable<T>, Long, Histogram1d<T>> histogramOp;
+
 		private Computers.Arity2<Iterable<T>, T, BitType> thresholdOp;
 
 		/**
@@ -413,8 +418,8 @@ public final class ApplyThresholdMethodLocal {
 				{
 					// Note: one bin per grey level, as for global thresholds, would
 					// cost up to 65536 bins per pixel on 16-bit images.
-					final var histogram = Thresholds.histogram(inputNeighborhood,
-						null, Thresholds.MAX_LOCAL_LEVEL_BINS);
+					final var histogram = histogramOp.apply(inputNeighborhood,
+						Thresholds.MAX_LOCAL_LEVEL_BINS);
 					final var threshold = inputNeighborhood.iterator().next()
 						.createVariable();
 					if (histogram.getBinCount() < 2) histogram.getCenterValue(0,

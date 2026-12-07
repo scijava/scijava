@@ -35,6 +35,7 @@ import java.util.function.Function;
 
 import org.scijava.concurrent.Parallelization;
 import org.scijava.function.Computers;
+import org.scijava.ops.spi.Nullable;
 import org.scijava.ops.spi.OpDependency;
 
 import net.imglib2.Dimensions;
@@ -112,13 +113,14 @@ public class DefaultTubeness<T extends RealType<T>> implements
 	 * @param input the 2D or 3D input image
 	 * @param sigma the scale of the Gaussian smoothing, in calibrated units
 	 * @param calibration the physical size of a pixel along each dimension
-	 *          (missing entries default to 1); both the Gaussian smoothing and
-	 *          the Hessian are computed in these calibrated units
+	 *          (missing entries default to 1, and no calibration means 1 along
+	 *          every dimension); both the Gaussian smoothing and the Hessian are
+	 *          computed in these calibrated units
 	 * @param tubeness the output tubeness image
 	 */
 	@Override
 	public void compute(final RandomAccessibleInterval<T> input,
-		final Double sigma, final double[] calibration,
+		final Double sigma, @Nullable double[] calibration,
 		final IterableInterval<DoubleType> tubeness)
 	{
 
@@ -127,6 +129,7 @@ public class DefaultTubeness<T extends RealType<T>> implements
 			throw new IllegalArgumentException("Cannot compute tubeness for " +
 				numDimensions + "D images");
 		}
+		if (calibration == null) calibration = new double[0];
 		// Sigmas in pixel units.
 		final var sigmas = new double[numDimensions];
 		final var cals = new double[numDimensions];
@@ -255,34 +258,5 @@ public class DefaultTubeness<T extends RealType<T>> implements
 			if (val1 >= 0. || val2 >= 0.) output.setZero();
 			else output.set(sigma * sigma * Math.sqrt(val1 * val2));
 		}
-	}
-}
-
-/**
- * The tubeness filter without calibration, i.e. with a pixel size of 1 along
- * every dimension. See {@link DefaultTubeness}.
- *
- * @param <T> the type of the source pixels
- * @implNote op names='filter.tubeness'
- */
-class DefaultTubenessWithoutCalibration<T extends RealType<T>> implements
-	Computers.Arity2<RandomAccessibleInterval<T>, Double, IterableInterval<DoubleType>>
-{
-
-	@OpDependency(name = "filter.tubeness")
-	Computers.Arity3<RandomAccessibleInterval<T>, Double, double[], IterableInterval<DoubleType>> tubenessOp;
-
-	/**
-	 * Computes the tubeness of an uncalibrated input image.
-	 *
-	 * @param input the 2D or 3D input image
-	 * @param sigma the scale of the Gaussian smoothing, in pixels
-	 * @param tubeness the output tubeness image
-	 */
-	@Override
-	public void compute(final RandomAccessibleInterval<T> input,
-		final Double sigma, final IterableInterval<DoubleType> tubeness)
-	{
-		tubenessOp.compute(input, sigma, new double[] {}, tubeness);
 	}
 }

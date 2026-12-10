@@ -494,6 +494,83 @@ public class ScriptSessionTest {
 			.equals(Arrays.asList(expected)));
 	}
 
+	/**
+	 * Tests that a session is DISCONNECTED until its server launches, then
+	 * INITIALIZING, then CONNECTED once the server is initialized; and
+	 * DISCONNECTED again once closed.
+	 */
+	@Test
+	public void testStatusConnected() {
+		final List<ConnectionStatus> statuses = new CopyOnWriteArrayList<>();
+		try (ScriptSession session = new ScriptSession(service, fake)) {
+			session.setStatusListener(statuses::add);
+			assertEquals(Collections.singletonList(ConnectionStatus.DISCONNECTED),
+				statuses);
+			session.update("x");
+			waitFor(() -> last(statuses) == ConnectionStatus.CONNECTED);
+			assertEquals(Arrays.asList(ConnectionStatus.DISCONNECTED,
+				ConnectionStatus.INITIALIZING, ConnectionStatus.CONNECTED), statuses);
+			assertEquals(ConnectionStatus.CONNECTED, session.status());
+		}
+		assertEquals(ConnectionStatus.DISCONNECTED, last(statuses));
+	}
+
+	/** Tests that a failed server start is reported, with its cause. */
+	@Test
+	public void testStatusFailedStart() throws Exception {
+		final List<ConnectionStatus> statuses = new CopyOnWriteArrayList<>();
+		HighPlugin.failure = new IllegalStateException("broken plugin");
+		try (ScriptSession session = new ScriptSession(service, fake)) {
+			session.setStatusListener(statuses::add);
+			session.update("x");
+			// NB: Without a server, completion gives an empty list.
+			assertTrue(session.completion("x", 1).get(10, TimeUnit.SECONDS)
+				.getItems().isEmpty());
+			assertEquals(ConnectionStatus.State.FAILED, session.status().state());
+			assertEquals("broken plugin", session.status().failure().get()
+				.getMessage());
+			assertEquals(Arrays.asList(ConnectionStatus.DISCONNECTED,
+				ConnectionStatus.INITIALIZING, session.status()), statuses);
+		}
+		finally {
+			HighPlugin.failure = null;
+		}
+	}
+
+	/**
+	 * Tests that a failed server initialization is reported, with its cause,
+	 * and that the server is still used.
+	 */
+	@Test
+	public void testStatusFailedInitialize() {
+		final FakeServer refusing = new FakeServer("refusing", new Environment()) {
+
+			@Override
+			public CompletableFuture<InitializeResult> initialize(
+				final InitializeParams params)
+			{
+				final CompletableFuture<InitializeResult> no =
+					new CompletableFuture<>();
+				no.completeExceptionally(new IllegalStateException("no init"));
+				return no;
+			}
+		};
+		HighPlugin.next = refusing;
+		try (ScriptSession session = new ScriptSession(service, fake)) {
+			session.update("x");
+			waitFor(() -> refusing.events.contains("open 1 x"));
+			assertEquals(ConnectionStatus.State.FAILED, session.status().state());
+			assertEquals("no init", session.status().failure().get().getMessage());
+		}
+		finally {
+			HighPlugin.next = null;
+		}
+	}
+
+	private static <T> T last(final List<T> heard) {
+		return heard.get(heard.size() - 1);
+	}
+
 	private static List<String> messages(final List<Diagnostic> diagnostics) {
 		return diagnostics.stream().map(d -> d.getMessage().getLeft()).collect(
 			Collectors.toList());

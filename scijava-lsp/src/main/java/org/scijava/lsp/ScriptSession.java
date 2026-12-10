@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -112,6 +113,14 @@ public final class ScriptSession implements AutoCloseable {
 	private volatile Supplier<File> file = () -> null;
 	private final Logger log;
 	private volatile Consumer<List<Diagnostic>> diagnosticsListener;
+
+	/**
+	 * Guards the {@link #status}. Held as changes are reported, so that
+	 * listeners hear each change in order.
+	 */
+	private final Object statusLock = new Object();
+	private volatile Consumer<ConnectionStatus> statusListener;
+	private ConnectionStatus status = ConnectionStatus.DISCONNECTED;
 
 	/** The server, once all it was told or asked so far is sent. */
 	private CompletableFuture<Optional<LanguageServer>> server =
@@ -194,6 +203,29 @@ public final class ScriptSession implements AutoCloseable {
 		final Consumer<List<Diagnostic>> listener)
 	{
 		diagnosticsListener = listener;
+	}
+
+	/**
+	 * Sets who to tell how the session is connected to its server: at once, then
+	 * each time that changes.
+	 * <p>
+	 * The listener is called on the session's or the server's thread, while the
+	 * status is locked so that changes are heard in order: it should return
+	 * quickly (e.g. passing the status on to a UI thread).
+	 * </p>
+	 */
+	public void setStatusListener(final Consumer<ConnectionStatus> listener) {
+		synchronized (statusLock) {
+			statusListener = listener;
+			tellStatus();
+		}
+	}
+
+	/** How the session is connected to its server, as of now. */
+	public ConnectionStatus status() {
+		synchronized (statusLock) {
+			return status;
+		}
 	}
 
 	/**
@@ -313,6 +345,7 @@ public final class ScriptSession implements AutoCloseable {
 			closed = true;
 			server = server.thenApplyAsync(s -> {
 				s.ifPresent(this::stop);
+				stopped();
 				return Optional.empty();
 			}, TALK);
 			done = server;
@@ -458,12 +491,14 @@ public final class ScriptSession implements AutoCloseable {
 		generation++;
 		server = server.thenApplyAsync(old -> {
 			old.ifPresent(this::stop);
+			starting();
 			try {
 				return Optional.of(start(env));
 			}
 			catch (final RuntimeException | LinkageError exc) {
 				final Logger l = log;
 				if (l != null) l.warn("Could not start a language server", exc);
+				started(exc);
 				return Optional.empty();
 			}
 		}, TALK);
@@ -535,16 +570,71 @@ public final class ScriptSession implements AutoCloseable {
 		if (s instanceof LanguageClientAware) {
 			((LanguageClientAware) s).connect(new Client(s));
 		}
+		Throwable failure = null;
 		try {
 			final CompletableFuture<InitializeResult> init = s.initialize(
 				new InitializeParams());
 			if (init != null) init.get(INITIALIZE_TIMEOUT, TimeUnit.MILLISECONDS);
 		}
+		catch (final ExecutionException exc) {
+			failure = exc.getCause() == null ? exc : exc.getCause();
+		}
 		catch (final Exception exc) {
-			// NB: Not initialized (in time): asked anyway, answering what it can.
+			failure = exc;
 		}
 		s.initialized(new InitializedParams());
+		// NB: The server is used even if it failed to initialize in time.
+		started(failure);
 		return s;
+	}
+
+	// -- Server status --
+
+	/**
+	 * Notes that a new server is starting (once the one moved away from is
+	 * stopped).
+	 */
+	private void starting() {
+		synchronized (statusLock) {
+			status = ConnectionStatus.INITIALIZING;
+			tellStatus();
+		}
+	}
+
+	/**
+	 * Notes that the server started: initialized, if {@code failure} is null;
+	 * otherwise failed to start or initialize (in time).
+	 */
+	private void started(final Throwable failure) {
+		synchronized (statusLock) {
+			status = failure == null ? ConnectionStatus.CONNECTED : ConnectionStatus
+				.failed(failure);
+			tellStatus();
+		}
+	}
+
+	/** Notes that the server stopped, as the session closed. */
+	private void stopped() {
+		synchronized (statusLock) {
+			status = ConnectionStatus.DISCONNECTED;
+			tellStatus();
+		}
+	}
+
+	/**
+	 * Tells the status listener, if any, the status as of now. NB: Called with
+	 * {@link #statusLock} held, so that it hears each change in order.
+	 */
+	private void tellStatus() {
+		final Consumer<ConnectionStatus> listener = statusListener;
+		if (listener == null) return;
+		try {
+			listener.accept(status);
+		}
+		catch (final RuntimeException exc) {
+			final Logger l = log;
+			if (l != null) l.debug("Session listener failed", exc);
+		}
 	}
 
 	/** Shuts a server down. */

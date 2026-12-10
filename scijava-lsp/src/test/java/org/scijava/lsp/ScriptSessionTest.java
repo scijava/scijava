@@ -42,6 +42,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +58,9 @@ import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.SignatureHelp;
+import org.eclipse.lsp4j.WorkDoneProgressBegin;
+import org.eclipse.lsp4j.WorkDoneProgressEnd;
+import org.eclipse.lsp4j.WorkDoneProgressReport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -486,14 +490,6 @@ public class ScriptSessionTest {
 		}
 	}
 
-	// -- Helper methods --
-
-	/** Waits until the problems heard last are those given. */
-	private void awaitHeard(final String... expected) {
-		waitFor(() -> !heard.isEmpty() && messages(heard.get(heard.size() - 1))
-			.equals(Arrays.asList(expected)));
-	}
-
 	/**
 	 * Tests that a session is DISCONNECTED until its server launches, then
 	 * INITIALIZING, then CONNECTED once the server is initialized; and
@@ -567,8 +563,170 @@ public class ScriptSessionTest {
 		}
 	}
 
+	/**
+	 * Tests that a server utilizing the initialization token in InitializeParams
+	 * has its progress recorded in the ScriptSession.
+	 */
+	@Test
+	public void testInitializeProgress() throws Exception {
+		// Set up our fake server
+		final CompletableFuture<InitializeResult> ready = new CompletableFuture<>();
+		final List<InitializeParams> inits = new CopyOnWriteArrayList<>();
+		final FakeServer slow = new FakeServer("slow", new Environment()) {
+
+			@Override
+			public CompletableFuture<InitializeResult> initialize(
+				final InitializeParams params)
+			{
+				inits.add(params);
+				return ready;
+			}
+		};
+		// Start a script session that will use it
+		HighPlugin.next = slow;
+		try (ScriptSession session = new ScriptSession(service, fake)) {
+			// Begin initialization
+			session.update("x");
+			waitFor(() -> !inits.isEmpty());
+			// Ensure the ScriptSession is asking for work done progress
+			final InitializeParams params = inits.get(0);
+			assertTrue(params.getCapabilities().getWindow().getWorkDoneProgress());
+			// Tell the ScriptSession we are starting the initialization task
+			final String token = params.getWorkDoneToken().getLeft();
+			slow.progress(token, begin("Building environment", null));
+			WorkDoneProgress task = session.progress().get(0);
+			assertEquals("Building environment", task.title());
+			assertEquals(Optional.empty(), task.message());
+			assertEquals(OptionalInt.empty(), task.percentage());
+			// Then update our progress
+			slow.progress(token, report("Solving", 10));
+			assertEquals(1, session.progress().size());
+			task = session.progress().get(0);
+			assertEquals("Building environment", task.title());
+			assertEquals(Optional.of("Solving"), task.message());
+			assertEquals(OptionalInt.of(10), task.percentage());
+			// Still initializing, and told nothing more
+			assertEquals(ConnectionStatus.INITIALIZING, session.status());
+			assertFalse(slow.events.contains("initialized"));
+			// Then complete the task
+			slow.progress(token, end());
+			ready.complete(new InitializeResult(new ServerCapabilities()));
+			waitFor(() -> session.status() == ConnectionStatus.CONNECTED);
+			// Assert the initialization task is no longer around
+			assertTrue(session.progress().isEmpty());
+		}
+		finally {
+			HighPlugin.next = null;
+		}
+	}
+
+	/**
+	 * Tests that a connected server's progress is reported as it begins,
+	 * changes and ends, overlapping, without changing the status.
+	 */
+	@Test
+	public void testProgress() {
+		final List<ConnectionStatus> statuses = new CopyOnWriteArrayList<>();
+		final List<List<WorkDoneProgress>> progress = new CopyOnWriteArrayList<>();
+		try (ScriptSession session = new ScriptSession(service, fake)) {
+			session.update("x");
+			waitFor(() -> session.status() == ConnectionStatus.CONNECTED);
+			final FakeServer server = server(0);
+			session.setStatusListener(statuses::add);
+			session.setProgressListener(progress::add);
+			assertEquals(Collections.singletonList(ConnectionStatus.CONNECTED),
+				statuses);
+
+			server.progress("a", begin("A", null));
+			server.progress("b", begin("B", "b1"));
+			server.progress("a", report("a1", 50));
+			server.progress("a", end());
+			server.progress("b", end());
+			assertEquals(Arrays.asList("", "A", "A, B: b1", "A: a1 (50%), B: b1",
+				"B: b1", ""), texts(progress));
+			assertEquals(Collections.singletonList(ConnectionStatus.CONNECTED),
+				statuses);
+		}
+	}
+
+	/**
+	 * When the {@link ScriptSession} detects an {@link Environment} change,
+	 * it shuts down its {@link org.eclipse.lsp4j.services.LanguageServer} and
+	 * starts a new one. This test ensures that
+	 * {@link org.eclipse.lsp4j.WorkDoneProgressNotification}s emitted by the old
+	 * server are not recorded; nor are those of a server stopped as the session
+	 * closes.
+	 */
+	@Test
+	public void testOldServerProgress() {
+		final FakeServer second;
+		final ScriptSession closed;
+		try (ScriptSession session = new ScriptSession(service, fake)) {
+			// Create the first server
+			session.update("#@script(env=/a)\nx.ma");
+			final FakeServer first = server(0);
+			// Create the second server
+			session.update("#@script(env=/b)\nx.ma");
+			second = server(1);
+			waitFor(() -> second.events.size() >= 2);
+			assertEquals(ConnectionStatus.CONNECTED, session.status());
+
+			// Progress updates emitted by the old server aren't captured
+			first.progress("old", begin("Old", null));
+			assertTrue(session.progress().isEmpty());
+			// Progress updates emitted by the new server are
+			second.progress("new", begin("New", null));
+			assertEquals("New", session.progress().get(0).title());
+			closed = session;
+		}
+		// Closing forgets the tasks in progress
+		assertTrue(closed.progress().isEmpty());
+		// Closed sessions don't record progress updates
+		second.progress("late", begin("Late", null));
+		assertTrue(closed.progress().isEmpty());
+	}
+
+	// -- Helper methods --
+
+	/** Waits until the problems heard last are those given. */
+	private void awaitHeard(final String... expected) {
+		waitFor(() -> !heard.isEmpty() && messages(heard.get(heard.size() - 1))
+			.equals(Arrays.asList(expected)));
+	}
+
+	private static WorkDoneProgressBegin begin(final String title,
+		final String message)
+	{
+		final WorkDoneProgressBegin b = new WorkDoneProgressBegin();
+		b.setTitle(title);
+		b.setMessage(message);
+		return b;
+	}
+
+	private static WorkDoneProgressReport report(final String message,
+		final Integer percentage)
+	{
+		final WorkDoneProgressReport r = new WorkDoneProgressReport();
+		r.setMessage(message);
+		r.setPercentage(percentage);
+		return r;
+	}
+
+	private static WorkDoneProgressEnd end() {
+		return new WorkDoneProgressEnd();
+	}
+
 	private static <T> T last(final List<T> heard) {
 		return heard.get(heard.size() - 1);
+	}
+
+	/** Each progress heard, as text: e.g. "A: a1 (50%), B: b1". */
+	private static List<String> texts(
+		final List<List<WorkDoneProgress>> progress)
+	{
+		return progress.stream().map(p -> p.stream().map(
+			WorkDoneProgress::toString).collect(Collectors.joining(", "))).collect(
+				Collectors.toList());
 	}
 
 	private static List<String> messages(final List<Diagnostic> diagnostics) {

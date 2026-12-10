@@ -62,6 +62,7 @@ import org.eclipse.lsp4j.InitializedParams;
 import org.eclipse.lsp4j.MarkupContent;
 import org.eclipse.lsp4j.ParameterInformation;
 import org.eclipse.lsp4j.Position;
+import org.eclipse.lsp4j.ProgressParams;
 import org.eclipse.lsp4j.PublishDiagnosticsParams;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.ServerCapabilities;
@@ -70,6 +71,7 @@ import org.eclipse.lsp4j.SignatureHelpParams;
 import org.eclipse.lsp4j.SignatureInformation;
 import org.eclipse.lsp4j.TextDocumentItem;
 import org.eclipse.lsp4j.TextEdit;
+import org.eclipse.lsp4j.WorkDoneProgressNotification;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageClientAware;
@@ -301,6 +303,12 @@ public final class FakeLanguageServers {
 		{
 			return CompletableFuture.completedFuture(new InitializeResult(
 				new ServerCapabilities()));
+		}
+
+		/** Reports progress to its client, with the given token. */
+		void progress(final String token, final WorkDoneProgressNotification note) {
+			client.notifyProgress(new ProgressParams(Either.forLeft(token), Either
+				.forLeft(note)));
 		}
 
 		@Override

@@ -50,6 +50,7 @@ import java.util.function.Supplier;
 import javax.script.Bindings;
 import javax.script.ScriptContext;
 
+import org.eclipse.lsp4j.ClientCapabilities;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionList;
 import org.eclipse.lsp4j.CompletionParams;
@@ -66,6 +67,7 @@ import org.eclipse.lsp4j.InsertReplaceEdit;
 import org.eclipse.lsp4j.MessageActionItem;
 import org.eclipse.lsp4j.MessageParams;
 import org.eclipse.lsp4j.Position;
+import org.eclipse.lsp4j.ProgressParams;
 import org.eclipse.lsp4j.PublishDiagnosticsParams;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.SignatureHelp;
@@ -76,6 +78,12 @@ import org.eclipse.lsp4j.TextDocumentIdentifier;
 import org.eclipse.lsp4j.TextDocumentItem;
 import org.eclipse.lsp4j.TextEdit;
 import org.eclipse.lsp4j.VersionedTextDocumentIdentifier;
+import org.eclipse.lsp4j.WindowClientCapabilities;
+import org.eclipse.lsp4j.WorkDoneProgressBegin;
+import org.eclipse.lsp4j.WorkDoneProgressCreateParams;
+import org.eclipse.lsp4j.WorkDoneProgressEnd;
+import org.eclipse.lsp4j.WorkDoneProgressNotification;
+import org.eclipse.lsp4j.WorkDoneProgressReport;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageClientAware;
@@ -94,8 +102,8 @@ public final class ScriptSession implements AutoCloseable {
 
 	private static final AtomicInteger UNTITLED = new AtomicInteger();
 
-	/** How long to wait for a server to initialize, in milliseconds. */
-	private static final long INITIALIZE_TIMEOUT = 10_000;
+	/** How long to wait for a server to shut down, in milliseconds. */
+	private static final long SHUTDOWN_TIMEOUT = 10_000;
 
 	/** Where sessions talk to their servers (each in order). */
 	private static final ExecutorService TALK = Executors.newCachedThreadPool(
@@ -115,12 +123,20 @@ public final class ScriptSession implements AutoCloseable {
 	private volatile Consumer<List<Diagnostic>> diagnosticsListener;
 
 	/**
-	 * Guards the {@link #status}. Held as changes are reported, so that
-	 * listeners hear each change in order.
+	 * Guards how the session is connected and what its server is doing:
+	 * {@link #status}, {@link #inProgress} and {@link #initToken}. One lock, as
+	 * changes may touch both, which listeners (called holding it, in order) see
+	 * consistently.
 	 */
 	private final Object statusLock = new Object();
 	private volatile Consumer<ConnectionStatus> statusListener;
+	private volatile Consumer<List<WorkDoneProgress>> progressListener;
 	private ConnectionStatus status = ConnectionStatus.DISCONNECTED;
+	/** What the current server is doing, by progress token, in start order. */
+	private final Map<String, WorkDoneProgress> inProgress =
+		new LinkedHashMap<>();
+	/** The token of the current server's initialization progress. */
+	private String initToken;
 
 	/** The server, once all it was told or asked so far is sent. */
 	private CompletableFuture<Optional<LanguageServer>> server =
@@ -221,10 +237,36 @@ public final class ScriptSession implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * Sets who to tell what the server is doing, as it reports it: at once, then
+	 * each time that changes. Called as {@link #setStatusListener} listeners
+	 * are.
+	 */
+	public void setProgressListener(
+		final Consumer<List<WorkDoneProgress>> listener)
+	{
+		synchronized (statusLock) {
+			progressListener = listener;
+			tellProgress();
+		}
+	}
+
 	/** How the session is connected to its server, as of now. */
 	public ConnectionStatus status() {
 		synchronized (statusLock) {
 			return status;
+		}
+	}
+
+	/**
+	 * Tasks the server is currently performing.
+	 *
+	 * @return current {@link WorkDoneProgress}
+	 * @see ScriptSession#setProgressListener to be notified on updates to this list.
+	 */
+	public List<WorkDoneProgress> progress() {
+		synchronized (statusLock) {
+			return List.copyOf(inProgress.values());
 		}
 	}
 
@@ -351,7 +393,7 @@ public final class ScriptSession implements AutoCloseable {
 			done = server;
 		}
 		try {
-			done.get(INITIALIZE_TIMEOUT, TimeUnit.MILLISECONDS);
+			done.get(SHUTDOWN_TIMEOUT, TimeUnit.MILLISECONDS);
 		}
 		catch (final Exception exc) {
 			final Logger l = log;
@@ -488,10 +530,10 @@ public final class ScriptSession implements AutoCloseable {
 		final Environment env = doc.environment(file.get());
 		if (closed || environment.equals(Optional.of(env))) return false;
 		environment = Optional.of(env);
-		generation++;
+		final int g = ++generation;
 		server = server.thenApplyAsync(old -> {
 			old.ifPresent(this::stop);
-			starting();
+			starting("scijava-init-" + g);
 			try {
 				return Optional.of(start(env));
 			}
@@ -562,7 +604,9 @@ public final class ScriptSession implements AutoCloseable {
 	/**
 	 * Launches a server of an environment, becomes its client, and initializes
 	 * it: as LSP says, it awaits the server's answer before telling it anything
-	 * else. (Servers in process answer at once.)
+	 * else, however long that takes (e.g. building its environment, as it may
+	 * report). A server that fails says so, or its connection fails. (Servers
+	 * in process answer at once.)
 	 */
 	private LanguageServer start(final Environment env) {
 		final LanguageServer s = launch.apply(env);
@@ -573,51 +617,110 @@ public final class ScriptSession implements AutoCloseable {
 		Throwable failure = null;
 		try {
 			final CompletableFuture<InitializeResult> init = s.initialize(
-				new InitializeParams());
-			if (init != null) init.get(INITIALIZE_TIMEOUT, TimeUnit.MILLISECONDS);
+				initializeParams());
+			if (init != null) init.get();
 		}
 		catch (final ExecutionException exc) {
 			failure = exc.getCause() == null ? exc : exc.getCause();
+		}
+		catch (final InterruptedException exc) {
+			Thread.currentThread().interrupt();
+			failure = exc;
 		}
 		catch (final Exception exc) {
 			failure = exc;
 		}
 		s.initialized(new InitializedParams());
-		// NB: The server is used even if it failed to initialize in time.
+		// NB: The server is used even if it failed to initialize.
 		started(failure);
 		return s;
+	}
+
+	/**
+	 * What a server is told as it is initialized: that it may report its
+	 * progress, of initializing too (with the token of {@link #starting}).
+	 */
+	private InitializeParams initializeParams() {
+		final WindowClientCapabilities window = new WindowClientCapabilities();
+		window.setWorkDoneProgress(true);
+		final ClientCapabilities capabilities = new ClientCapabilities();
+		capabilities.setWindow(window);
+		final InitializeParams params = new InitializeParams();
+		params.setCapabilities(capabilities);
+		synchronized (statusLock) {
+			params.setWorkDoneToken(initToken);
+		}
+		return params;
 	}
 
 	// -- Server status --
 
 	/**
 	 * Notes that a new server is starting (once the one moved away from is
-	 * stopped).
+	 * stopped), which reports its initialization's progress with the given
+	 * token.
 	 */
-	private void starting() {
+	private void starting(final String token) {
 		synchronized (statusLock) {
+			// NB: Messages of the server moved away from are not heard any more.
+			current = null;
 			status = ConnectionStatus.INITIALIZING;
+			final boolean busy = !inProgress.isEmpty();
+			inProgress.clear();
+			initToken = token;
 			tellStatus();
+			if (busy) tellProgress();
 		}
 	}
 
 	/**
 	 * Notes that the server started: initialized, if {@code failure} is null;
-	 * otherwise failed to start or initialize (in time).
+	 * otherwise failed to start or initialize.
 	 */
 	private void started(final Throwable failure) {
 		synchronized (statusLock) {
 			status = failure == null ? ConnectionStatus.CONNECTED : ConnectionStatus
 				.failed(failure);
+			// NB: Done initializing, whether or not the server said so.
+			final boolean ended = initToken != null && inProgress.remove(
+				initToken) != null;
 			tellStatus();
+			if (ended) tellProgress();
 		}
 	}
 
 	/** Notes that the server stopped, as the session closed. */
 	private void stopped() {
 		synchronized (statusLock) {
+			// NB: Messages of the server stopped are not heard any more.
+			current = null;
 			status = ConnectionStatus.DISCONNECTED;
+			final boolean busy = !inProgress.isEmpty();
+			inProgress.clear();
 			tellStatus();
+			if (busy) tellProgress();
+		}
+	}
+
+	/** Notes a server's progress (see {@link Client#notifyProgress}). */
+	private void progress(final String token,
+		final WorkDoneProgressNotification note)
+	{
+		synchronized (statusLock) {
+			final WorkDoneProgress known = inProgress.get(token);
+			if (note instanceof WorkDoneProgressBegin) {
+				inProgress.put(token, WorkDoneProgress.begun(token,
+					(WorkDoneProgressBegin) note));
+			}
+			else if (note instanceof WorkDoneProgressReport) {
+				if (known == null) return;
+				inProgress.put(token, known.reported((WorkDoneProgressReport) note));
+			}
+			else if (note instanceof WorkDoneProgressEnd) {
+				if (inProgress.remove(token) == null) return;
+			}
+			else return;
+			tellProgress();
 		}
 	}
 
@@ -626,10 +729,18 @@ public final class ScriptSession implements AutoCloseable {
 	 * {@link #statusLock} held, so that it hears each change in order.
 	 */
 	private void tellStatus() {
-		final Consumer<ConnectionStatus> listener = statusListener;
+		tell(statusListener, status);
+	}
+
+	/** As {@link #tellStatus()}, for the progress listener. */
+	private void tellProgress() {
+		tell(progressListener, List.copyOf(inProgress.values()));
+	}
+
+	private <T> void tell(final Consumer<T> listener, final T news) {
 		if (listener == null) return;
 		try {
-			listener.accept(status);
+			listener.accept(news);
 		}
 		catch (final RuntimeException exc) {
 			final Logger l = log;
@@ -814,6 +925,25 @@ public final class ScriptSession implements AutoCloseable {
 		public void logMessage(final MessageParams m) {
 			final Logger l = log;
 			if (l != null) l.debug("Language server: " + m.getMessage());
+		}
+
+		/** Lets the server report progress with a token of its own. */
+		@Override
+		public CompletableFuture<Void> createProgress(
+			final WorkDoneProgressCreateParams params)
+		{
+			return CompletableFuture.completedFuture(null);
+		}
+
+		/** Hears the server's progress, as it begins, reports on and ends it. */
+		@Override
+		public void notifyProgress(final ProgressParams p) {
+			// NB: Those of a server moved away from are out of date.
+			if (source != current || p == null || p.getToken() == null || p
+				.getValue() == null || !p.getValue().isLeft()) return;
+			final Either<String, Integer> token = p.getToken();
+			progress(token.isLeft() ? token.getLeft() : String.valueOf(token
+				.getRight()), p.getValue().getLeft());
 		}
 	}
 }

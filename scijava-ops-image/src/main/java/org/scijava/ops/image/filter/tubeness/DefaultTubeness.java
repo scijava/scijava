@@ -35,6 +35,7 @@ import java.util.function.Function;
 
 import org.scijava.concurrent.Parallelization;
 import org.scijava.function.Computers;
+import org.scijava.ops.spi.Nullable;
 import org.scijava.ops.spi.OpDependency;
 
 import net.imglib2.Dimensions;
@@ -83,6 +84,11 @@ import net.imglib2.view.Views;
  * <p>
  * Port of the tubeness filter of the VIB package, with original authors Mark
  * Longair and Stephan Preibisch, to ImageJ-ops.
+ * <p>
+ * Unlike VIB, which with calibration enabled smooths with calibrated sigmas
+ * but takes the second derivatives in pixel units, this op expresses the
+ * Hessian in calibrated units too, so that the same physical structure yields
+ * the same tubeness regardless of the (possibly anisotropic) sampling.
  *
  * @see <a href=
  *      "https://github.com/fiji/VIB/blob/master/src/main/java/features/Tubeness_.java">Tubeness
@@ -98,30 +104,38 @@ public class DefaultTubeness<T extends RealType<T>> implements
 	@OpDependency(name = "create.imgFactory")
 	private Function<Dimensions, ImgFactory<DoubleType>> createFactoryOp;
 
-	// TODO: make sure this works
 	@OpDependency(name = "transform.project")
 	private Computers.Arity3<RandomAccessibleInterval<DoubleType>, Computers.Arity1<Iterable<DoubleType>, DoubleType>, Integer, IterableInterval<DoubleType>> projector;
 
 	/**
-	 * TODO
+	 * Computes the tubeness of the input image.
 	 *
-	 * @param input
-	 * @param sigma
-	 * @param calibration
-	 * @param tubeness
+	 * @param input the 2D or 3D input image
+	 * @param sigma the scale of the Gaussian smoothing, in calibrated units
+	 * @param calibration the physical size of a pixel along each dimension
+	 *          (missing entries default to 1, and no calibration means 1 along
+	 *          every dimension); both the Gaussian smoothing and the Hessian are
+	 *          computed in these calibrated units
+	 * @param tubeness the output tubeness image
 	 */
 	@Override
 	public void compute(final RandomAccessibleInterval<T> input,
-		final Double sigma, final double[] calibration,
+		final Double sigma, @Nullable double[] calibration,
 		final IterableInterval<DoubleType> tubeness)
 	{
 
 		final var numDimensions = input.numDimensions();
+		if (numDimensions != 2 && numDimensions != 3) {
+			throw new IllegalArgumentException("Cannot compute tubeness for " +
+				numDimensions + "D images");
+		}
+		if (calibration == null) calibration = new double[0];
 		// Sigmas in pixel units.
 		final var sigmas = new double[numDimensions];
+		final var cals = new double[numDimensions];
 		for (var d = 0; d < sigmas.length; d++) {
-			final var cal = d < calibration.length ? calibration[d] : 1;
-			sigmas[d] = sigma / cal;
+			cals[d] = d < calibration.length ? calibration[d] : 1;
+			sigmas[d] = sigma / cals[d];
 		}
 
 		/*
@@ -153,10 +167,13 @@ public class DefaultTubeness<T extends RealType<T>> implements
 
 		try {
 			var es = Parallelization.getExecutorService();
-			// Hessian calculation.
-			HessianMatrix.calculateMatrix(Views.extendBorder(input), gaussian,
+			// Hessian calculation. Note: The created images are zero-min, so the
+			// input must be too, or the wrong window of the input is filtered.
+			HessianMatrix.calculateMatrix(Views.extendBorder(Views.zeroMin(input)),
+				gaussian,
 				gradient, hessian, new OutOfBoundsBorderFactory<>(), nThreads, es,
-				sigma);
+				sigmas);
+			calibrateHessian(hessian, cals);
 
 			// Hessian eigenvalues.
 			final var evs = TensorEigenValues
@@ -164,28 +181,35 @@ public class DefaultTubeness<T extends RealType<T>> implements
 					.createAppropriateResultImg(hessian, factory, new DoubleType()),
 					nThreads, es);
 
-			final Computers.Arity1<Iterable<DoubleType>, DoubleType> method;
-			switch (numDimensions) {
-				case 2:
-					method = new Tubeness2D(sigma);
-					break;
-				case 3:
-					method = new Tubeness3D(sigma);
-					break;
-				default:
-					System.err.println("Cannot compute tubeness for " + numDimensions +
-						"D images.");
-					return;
-			}
+			final Computers.Arity1<Iterable<DoubleType>, DoubleType> method =
+				numDimensions == 2 ? new Tubeness2D(sigma) : new Tubeness3D(sigma);
 			projector.compute(evs, method, numDimensions, tubeness);
-
-			return;
 		}
-		catch (final IncompatibleTypeException | InterruptedException
-				| ExecutionException e)
-		{
-			e.printStackTrace();
-			return;
+		catch (final IncompatibleTypeException | ExecutionException e) {
+			throw new IllegalStateException(e);
+		}
+		catch (final InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException(e);
+		}
+	}
+
+	/**
+	 * Converts the Hessian from pixel units to calibrated units, dividing the
+	 * component {@code (i, j)} by {@code cal[i] * cal[j]}.
+	 */
+	private static void calibrateHessian(final Img<DoubleType> hessian,
+		final double[] cals)
+	{
+		final var n = cals.length;
+		var c = 0;
+		for (var i = 0; i < n; i++) {
+			for (var j = i; j < n; j++, c++) {
+				final var scale = 1 / (cals[i] * cals[j]);
+				if (scale == 1) continue;
+				for (final var t : Views.hyperSlice(hessian, n, c))
+					t.mul(scale);
+			}
 		}
 	}
 
@@ -234,30 +258,5 @@ public class DefaultTubeness<T extends RealType<T>> implements
 			if (val1 >= 0. || val2 >= 0.) output.setZero();
 			else output.set(sigma * sigma * Math.sqrt(val1 * val2));
 		}
-	}
-}
-
-/**
- * @implNote op names='filter.tubeness'
- */
-class DefaultTubenessWithoutCalibration<T extends RealType<T>> implements
-	Computers.Arity2<RandomAccessibleInterval<T>, Double, IterableInterval<DoubleType>>
-{
-
-	@OpDependency(name = "filter.tubeness")
-	Computers.Arity3<RandomAccessibleInterval<T>, Double, double[], IterableInterval<DoubleType>> tubenessOp;
-
-	/**
-	 * TODO Can this be removed?
-	 *
-	 * @param in1
-	 * @param in3
-	 * @param out
-	 */
-	@Override
-	public void compute(RandomAccessibleInterval<T> in1, Double in3,
-		IterableInterval<DoubleType> out)
-	{
-		tubenessOp.compute(in1, in3, new double[] {}, out);
 	}
 }

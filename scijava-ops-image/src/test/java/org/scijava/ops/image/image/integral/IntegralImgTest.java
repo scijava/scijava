@@ -34,7 +34,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import org.scijava.ops.image.AbstractOpTest;
 import org.scijava.ops.image.util.TestImgGeneration;
 import net.imglib2.Cursor;
-import net.imglib2.FinalInterval;
 import net.imglib2.IterableInterval;
 import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.img.Img;
@@ -89,20 +88,27 @@ public class IntegralImgTest extends AbstractOpTest {
 			new Nil<RandomAccessibleInterval<DoubleType>>()
 			{}).apply();
 
-		// Remove 0s from integralImg by shifting its interval by +1
-		final long[] min = new long[out2.numDimensions()];
-		final long[] max = new long[out2.numDimensions()];
+		testIterableIntervalSimilarity(Views.iterable(out1), Views.iterable(
+			out2));
+	}
 
-		for (int d = 0; d < out2.numDimensions(); ++d) {
-			min[d] = out2.min(d) + 1;
-			max[d] = out2.max(d);
+	@Test
+	public void testIntegralImage3D() {
+		final var twos = ArrayImgs.bytes(4, 3, 2);
+		twos.forEach(t -> t.set((byte) 2));
+		final var sums = ArrayImgs.doubles(4, 3, 2);
+		final var squares = ArrayImgs.doubles(4, 3, 2);
+		ops.op("image.integral").input(twos).output(sums).compute();
+		ops.op("image.squareIntegral").input(twos).output(squares).compute();
+		final var sc = sums.localizingCursor();
+		final var qc = squares.cursor();
+		while (sc.hasNext()) {
+			final var sum = sc.next().get();
+			final long count = (sc.getLongPosition(0) + 1) * (sc.getLongPosition(1) +
+				1) * (sc.getLongPosition(2) + 1);
+			assertEquals(2 * count, sum, 0);
+			assertEquals(4 * count, qc.next().get(), 0);
 		}
-
-		// Define the Interval on the infinite random accessibles
-		final FinalInterval interval = new FinalInterval(min, max);
-
-		testIterableIntervalSimilarity(Views.iterable(out1), Views.iterable(Views
-			.offsetInterval(out2, interval)));
 	}
 
 	public ArrayImg<ByteType, ByteArray> generateKnownByteArrayTestImgLarge() {
